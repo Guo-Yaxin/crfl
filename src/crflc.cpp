@@ -609,7 +609,7 @@ bool CRFLClient::run_tun() {
     }
 
     // 4. 主循环：TUN ↔ 中继双向转发 IP 包
-    char buffer[2048];
+    char buffer[65536];
     while (true) {
         fd_set read_fds;
         FD_ZERO(&read_fds);

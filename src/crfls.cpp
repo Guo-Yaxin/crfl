@@ -60,7 +60,7 @@ bool CRFLServer::start(){
     //5.select多路复用
    
 
-    char buffer[1024];
+    char buffer[65536];
 
     while(true){
         // 创建一个篮子（fd_set 是系统自带的类型，代表文件描述符集合）
