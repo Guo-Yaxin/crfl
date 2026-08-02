@@ -164,6 +164,7 @@ bool CRFLClient::connect_to_server(){
             m_remote_ssl = SSL_new(m_tls.ctx());
             SSL_set_fd(m_remote_ssl, m_remote_fd);
             SSL_set_tlsext_host_name(m_remote_ssl, m_tls_hostname.c_str());
+            SSL_set1_host(m_remote_ssl, m_tls_hostname.c_str());
             if (SSL_connect(m_remote_ssl) <= 0) {
                 std::cerr << "【Client】TLS 握手失败!" << std::endl;
                 SSL_free(m_remote_ssl);

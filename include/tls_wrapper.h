@@ -1,10 +1,4 @@
 #pragma once
-
-// ============================================================
-// tls_wrapper.h — TLS 加密层封装
-// 职责: SSL_CTX 管理 + 统一的 TCP I/O 函数 (自动适配加密/明文)
-// ============================================================
-
 #include <string>
 #include <vector>
 #include <openssl/ssl.h>
@@ -14,11 +8,6 @@
 // 全局 SSL_CTX 工厂 (整个进程一个实例)
 // - 服务端: 加载证书+私钥, 对每个新连接生产 SSL*
 // - 客户端: 创建最小 SSL_CTX (不验证证书), 对连接生产一个 SSL*
-//
-// 必须作为类成员变量 (不能是局部变量)
-// 原因: SSL_CTX 的寿命必须 ≥ 所有由它创建的 SSL* 对象
-//       如果 SSL_CTX 先释放, SSL* 变成野指针 → 崩溃
-
 class TLSManager {
 public:
     TLSManager();
@@ -55,6 +44,4 @@ private:
 
 int  tcp_read (int fd, SSL* ssl, void* buf, int len);
 int  tcp_write(int fd, SSL* ssl, const void* buf, int len);
-
-// 注意: ssl 传引用 (SSL*&), 关闭后自动置 nullptr 防止野指针
 void tcp_close(int fd, SSL*& ssl);

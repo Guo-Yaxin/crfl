@@ -41,18 +41,10 @@ static std::string guess_hostname(const std::string& path) {
     return name;
 }
 // ==================== SNI 回调 ====================
-//
-// 什么时候触发:
 //   客户端 TLS 握手时说 "SNI=test.local" (即 crflc -s test.local)
 //   OpenSSL 自动调用此函数
-//
-// 参数说明:
 //   ssl   = OpenSSL 传进来, 当前这条连接的 SSL 对象
-//   ad    = OpenSSL 要求的参数, 但我们用不上, 所以写 int* /*ad*/ 消除编译警告
 //   arg   = init_server 时我们传进去的 this 指针, OpenSSL 原样传回
-//
-// 返回值:
-//   SSL_TLSEXT_ERR_OK = 正常继续 (无论找没找到匹配证书都不中断连接)
 
 int TLSManager::on_sni(SSL* ssl, int* /*ad*/, void* arg) {
     // 拿到客户端请求的域名
@@ -183,7 +175,6 @@ bool TLSManager::init_server(const std::string& cert_spec) {
 }
 
 // ==================== 客户端初始化 ====================
-// 创建最小 SSL_CTX: 不验证对方证书 (自签名测试场景)
 
 bool TLSManager::init_client(bool verify_peer) {
     if (m_enabled) return true;
@@ -226,10 +217,6 @@ bool TLSManager::enabled() const {
 
 // ==================== 工具函数 ====================
 
-// tcp_read: 统一读
-// - 有 SSL → SSL_read  (自动解密)
-// - 无 SSL → recv      (原始系统调用)
-
 int tcp_read(int fd, SSL* ssl, void* buf, int len) {
     if (ssl) {
         return SSL_read(ssl, buf, len);
@@ -238,10 +225,6 @@ int tcp_read(int fd, SSL* ssl, void* buf, int len) {
     }
 }
 
-// tcp_write: 统一写
-// - 有 SSL → SSL_write (自动加密)
-// - 无 SSL → send      (原始系统调用)
-
 int tcp_write(int fd, SSL* ssl, const void* buf, int len) {
     if (ssl) {
         return SSL_write(ssl, buf, len);
@@ -249,11 +232,6 @@ int tcp_write(int fd, SSL* ssl, const void* buf, int len) {
         return send(fd, buf, len, 0);
     }
 }
-
-// tcp_close: 统一关闭
-// - 有 SSL → SSL_shutdown (TLS关闭握手) + SSL_free + close(fd)
-// - 无 SSL → close(fd)
-// - ssl 传引用: 关闭后自动置 nullptr, 防止调用方持有野指针
 
 void tcp_close(int fd, SSL*& ssl) {
     if (ssl) {
