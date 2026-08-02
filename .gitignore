@@ -1,0 +1,18 @@
+# 编译产物
+crfls
+crflc
+*.o
+
+# 私钥文件
+*.key
+*.key.pem
+
+# 临时文件
+body_ecb.bin
+# 测试证书（仅公钥）
+*.crt
+*.pem
+
+# 打印用的衍生文件
+crfl_architecture.txt
+crfl_full_source.txt

@@ -6,12 +6,19 @@
 #include <arpa/inet.h>  // inet_ntoa 转换标准IP字符串需要的头文件
 #include "crfls.h"
 
-CRFLServer::CRFLServer(int port, int max_listeners, std::string password,std::string cert_spec, std::string tun_cidr)
-    :m_server_port(port),m_max_listeners(max_listeners),m_server_tcp_fd(-1),m_server_udp_fd(-1){
-        m_password.set(password);
-        if (!cert_spec.empty()) m_tls.init_server(cert_spec);
-        if (!tun_cidr.empty())  m_tun.init(max_listeners, tun_cidr);
-    }
+CRFLServer::CRFLServer(int port, int max_listeners, std::string password,
+                       std::string cert_spec, std::string tun_cidr,
+                       int web_port)
+    : m_server_port(port), m_max_listeners(max_listeners),
+      m_server_tcp_fd(-1), m_server_udp_fd(-1),
+      m_tun_cidr_str(tun_cidr),
+      m_start_time(time(NULL))
+{
+    m_password.set(password);
+    if (!cert_spec.empty()) m_tls.init_server(cert_spec);
+    if (!tun_cidr.empty())  m_tun.init(max_listeners, tun_cidr);
+    if (web_port > 0) m_web.start(web_port);
+}
 
 bool CRFLServer::start(){
     std::cout<<"【Server】正在初始化中继服务器..."<<std::endl;
@@ -79,6 +86,11 @@ bool CRFLServer::start(){
         // TUN 虚拟网卡 fd 也加入 select 监视
         if (m_tun.enabled()) {
             m_tun.collect_fds(&read_fds, &max_fd);
+        }
+        // Web 控制台 fd 也加入 select 监视
+        if (m_web.enabled()) {
+            FD_SET(m_web.fd(), &read_fds);
+            if (m_web.fd() > max_fd) max_fd = m_web.fd();
         }
 
         // 召唤看门狗！程序会在这里卡住（阻塞），直到篮子里有任何一个传呼机响了
@@ -157,7 +169,8 @@ bool CRFLServer::start(){
                     if(slot >= 0){
                         std::string resp = "SLOT:"+std::to_string(slot)+'\n';
                         tcp_write(new_client_fd, new_ssl, resp.c_str(), resp.size());
-                        m_tcp_clients.push_back({new_client_fd, true, slot, new_ssl});
+                        m_tcp_clients.push_back({new_client_fd, true, slot, new_ssl,
+                                                 time(NULL), 0, 0});
                         std::cout << "【Server】新监听客户端 fd=" << new_client_fd<< ", 分配 slot=" << slot << std::endl;
                     }
                     else{
@@ -172,7 +185,8 @@ bool CRFLServer::start(){
                     if(0 <= slot && slot < m_max_listeners){
                         const char*ok="OK\n";
                         tcp_write(new_client_fd, new_ssl, ok, strlen(ok));
-                        m_tcp_clients.push_back({new_client_fd, false, slot, new_ssl});
+                        m_tcp_clients.push_back({new_client_fd, false, slot, new_ssl,
+                                                 time(NULL), 0, 0});
                         std::cout << "【Server】新转发客户端 fd=" << new_client_fd<< ", 目标 slot=" << slot << std::endl;
                     }
                     else{
@@ -208,12 +222,16 @@ bool CRFLServer::start(){
                     --i;
                     continue;
                 }
-                
+
+                sender.rx_bytes += bytes_recieved;  // 统计接收字节数
+
                 if (sender.is_listener) {
                     // 监听端发来的数据 → 广播给所有转发端
-                    for (const TCPClient& client:m_tcp_clients) {
-                        if (!client.is_listener && client.slot == sender.slot)
+                    for (TCPClient& client : m_tcp_clients) {
+                        if (!client.is_listener && client.slot == sender.slot) {
                             tcp_write(client.fd, client.ssl, buffer, bytes_recieved);
+                            client.tx_bytes += bytes_recieved;  // 统计发送字节数
+                        }
                     }
                     // 同时写入 TUN（服务端本地进程可通过 TUN 观察/响应流量）
                     if (m_tun.enabled()) {
@@ -224,11 +242,12 @@ bool CRFLServer::start(){
                 }
                 else {
                     // 转发端发来的数据 → 只发给监听端
-                    for(const TCPClient& client:m_tcp_clients){
-                        if(client.is_listener && client.slot == sender.slot){
+                    for (TCPClient& client : m_tcp_clients) {
+                        if (client.is_listener && client.slot == sender.slot) {
                             tcp_write(client.fd, client.ssl, buffer, bytes_recieved);
+                            client.tx_bytes += bytes_recieved;  // 统计发送字节数
                         }
-                    }  
+                    }
                     // ← 这里不需要 TUN 写入（tun 没有 -f 端）
                 }
                 
@@ -248,11 +267,22 @@ bool CRFLServer::start(){
                 if (n <= 0) continue;
 
                 // 找到 slot 对应的监听客户端，把 IP 包发给它
-                for (const TCPClient& client : m_tcp_clients) {
+                for (TCPClient& client : m_tcp_clients) {
                     if (client.is_listener && client.slot == slot) {
                         tcp_write(client.fd, client.ssl, buffer, n);
+                        client.tx_bytes += n;  // 统计发送字节数
                     }
                 }
+            }
+        }
+
+        // ============ Web 控制台：浏览器请求处理 ============
+        if (m_web.enabled() && FD_ISSET(m_web.fd(), &read_fds)) {
+            int client_fd = m_web.accept_client();
+            if (client_fd >= 0) {
+                ServerSnapshot snap = build_snapshot();
+                std::string html = m_web.build_page(snap);
+                m_web.send_response(client_fd, html);
             }
         }
 
@@ -404,4 +434,61 @@ bool CRFLServer::start(){
     close(m_server_udp_fd);
 
     return true;
+}
+
+// ============================================================
+// build_snapshot — 收集服务器当前状态
+//
+// 遍历 TCP 客户端列表，把每个 slot 的监听端和转发端状态
+// 分别填入 ServerSnapshot，供 WebConsole::build_page() 使用。
+// ============================================================
+ServerSnapshot CRFLServer::build_snapshot() const {
+    ServerSnapshot snap;
+    snap.total_slots  = m_max_listeners;
+    snap.active_slots = 0;
+    snap.start_time   = m_start_time;
+    snap.current_time = time(NULL);
+    snap.tun_cidr     = m_tun_cidr_str;
+
+    // 初始化所有 slot 为"空闲"状态
+    snap.slots.resize(m_max_listeners);
+    for (int i = 0; i < m_max_listeners; i++) {
+        snap.slots[i].slot             = i;
+        snap.slots[i].listener_online  = false;
+        snap.slots[i].listener_rx      = 0;
+        snap.slots[i].listener_tx      = 0;
+        snap.slots[i].listener_since   = 0;
+        snap.slots[i].forwarder_count  = 0;
+        snap.slots[i].forwarder_rx     = 0;
+        snap.slots[i].forwarder_tx     = 0;
+
+        // 如果启用了 TUN，填上每个 slot 的 IP
+        if (!m_tun_cidr_str.empty()) {
+            uint32_t base_ip;
+            int prefix_len;
+            if (TUNManager::parse_cidr(m_tun_cidr_str, base_ip, prefix_len)) {
+                snap.slots[i].tun_ip = TUNManager::slot_ip_str(base_ip, i);
+            }
+        }
+    }
+
+    // 遍历 TCP 客户端，分别统计监听端和转发端
+    for (const TCPClient& c : m_tcp_clients) {
+        if (c.slot < 0 || c.slot >= m_max_listeners) continue;
+        SlotInfo& info = snap.slots[c.slot];
+
+        if (c.is_listener) {
+            info.listener_online = true;
+            info.listener_rx     = c.rx_bytes;
+            info.listener_tx     = c.tx_bytes;
+            info.listener_since  = c.connected_time;
+            snap.active_slots++;
+        } else {
+            info.forwarder_count++;
+            info.forwarder_rx += c.rx_bytes;
+            info.forwarder_tx += c.tx_bytes;
+        }
+    }
+
+    return snap;
 }

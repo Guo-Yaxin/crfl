@@ -10,6 +10,7 @@ int main(int argc, char* argv[]) {
     std::string password = "";
     std::string cert_spec = "";
     std::string tun_cidr = "";
+    int web_port = 0;             // Web 控制台端口（0 = 不启用）
 
     // 2. 从第 1 个单词开始（跳过程序名自己 argv[0]），挨个看用户输入了什么
     for (int i = 1; i < argc; ++i) {
@@ -46,6 +47,12 @@ int main(int argc, char* argv[]) {
                 i++;
             }
         }
+        else if (arg == "--web") {
+            if (i + 1 < argc) {
+                web_port = std::atoi(argv[i + 1]);
+                i++;
+            }
+        }
     }
 
     // 3. 大功告成，打印出来看看
@@ -58,7 +65,7 @@ int main(int argc, char* argv[]) {
     std::cout << "=========================================" << std::endl;
 
     //4.实例化服务器类
-    CRFLServer server(port, max_listeners, password, cert_spec, tun_cidr);
+    CRFLServer server(port, max_listeners, password, cert_spec, tun_cidr, web_port);
 
     if(!server.start()){
         std::cerr<<"服务器启动失败！"<<std::endl;
