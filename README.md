@@ -121,5 +121,15 @@ crfls -t -n 256
 You need to specify a virtual IP for each listening client, or just specify an IP range.
 
 ```bash
-crflc -s x.x.x.x -l 192.168.1.0/24
+crflc -s x.x.x.x -l 10.0.0.1/24
 ```
+
+### Web Console
+
+`crfls` can serve a web dashboard that shows slot status, traffic statistics, and connected clients.
+
+```bash
+crfls --web 8080
+```
+
+Open `http://<server>:8080` in a browser to view the dashboard.
