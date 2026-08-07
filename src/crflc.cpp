@@ -128,7 +128,7 @@ bool CRFLClient::connect_to_server(){
     if (m_tls_enabled) {
         // 域名 → DNS 解析 (把 "example.com" 变成 IP 地址)
         // std::cout<<"!"<<std::endl;
-        struct addrinfo hints, *res;
+        struct addrinfo hints, *res; //hints = 给 DNS 系统的一张"要求表"："我要查什么类型的地址？IPv4 还是 IPv6？TCP 还是 UDP？"
         std::memset(&hints, 0, sizeof(hints));
         hints.ai_family   = AF_INET;       // IPv4
         hints.ai_socktype = SOCK_STREAM;   // TCP
@@ -162,8 +162,8 @@ bool CRFLClient::connect_to_server(){
         // 然后 TLS 握手（如果启用）
         if (m_tls_enabled) {
             m_remote_ssl = SSL_new(m_tls.ctx());
-            SSL_set_fd(m_remote_ssl, m_remote_fd);
-            SSL_set_tlsext_host_name(m_remote_ssl, m_tls_hostname.c_str());
+            SSL_set_fd(m_remote_ssl, m_remote_fd); // 设置 SNI——告诉服务器要访问哪个域名（服务器用来选证书）
+            SSL_set_tlsext_host_name(m_remote_ssl, m_tls_hostname.c_str()); // 设置域名验证——告诉 OpenSSL 检查证书里有没有这个域名（客户端安全验证）
             SSL_set1_host(m_remote_ssl, m_tls_hostname.c_str());
             if (SSL_connect(m_remote_ssl) <= 0) {
                 std::cerr << "【Client】TLS 握手失败!" << std::endl;
@@ -243,7 +243,7 @@ bool CRFLClient::run_forward(){
     if (m_protocol == 1) {
         if (connect(m_remote_fd, (sockaddr*)&m_server_addr, sizeof(m_server_addr)) < 0) {
             std::cerr << "【Client】UDP connect 后绑定失败！" << std::endl;
-             tcp_close(m_remote_fd, m_remote_ssl);
+            tcp_close(m_remote_fd, m_remote_ssl);
             return false;
         }
         std::cout << "【Client】[UDP] 已锁定中继连接" << std::endl;
@@ -577,13 +577,23 @@ bool CRFLClient::run_listen(){
 }
 
 bool CRFLClient::run_tun() {
-    std::cout << "【Client】TUN 模式启动" << std::endl;
+    std::cout << "【Client】TUN 模式启动 (协议: " << (m_protocol == 0 ? "TCP" : "UDP") << ")" << std::endl;
 
     // 1. 连服务器 + 握手
     if (!connect_to_server()) return false;
     if (!do_handshake()) {
         tcp_close(m_remote_fd, m_remote_ssl);
         return false;
+    }
+
+    // UDP: 握手成功后 connect，锁定 NAT 映射（与 run_listen/run_forward 一致）
+    if (m_protocol == 1) {
+        if (connect(m_remote_fd, (sockaddr*)&m_server_addr, sizeof(m_server_addr)) < 0) {
+            std::cerr << "【Client】UDP connect 绑定失败！" << std::endl;
+            tcp_close(m_remote_fd, m_remote_ssl);
+            return false;
+        }
+        std::cout << "【Client】[UDP] 已锁定中继连接" << std::endl;
     }
 
     // 2. 算本机 TUN IP
@@ -625,23 +635,44 @@ bool CRFLClient::run_tun() {
             break;
         }
 
-        // 中继 → TUN
+        // 中继 → TUN（按协议分发读写方式）
         if (FD_ISSET(m_remote_fd, &read_fds)) {
             std::memset(buffer, 0, sizeof(buffer));
-            int n = tcp_read(m_remote_fd, m_remote_ssl, buffer, sizeof(buffer) - 1);
+            int n;
+            if (m_protocol == 0) {
+                n = tcp_read(m_remote_fd, m_remote_ssl, buffer, sizeof(buffer) - 1);
+            } else {
+                n = recv(m_remote_fd, buffer, sizeof(buffer) - 1, 0);
+            }
             if (n <= 0) {
+                if (m_protocol == 1) {
+                    // UDP 不因单次 recv 失败退出（可能是网络抖动）
+                    std::cerr << "【Client】[UDP] recv 异常(errno=" << errno << ")，继续..." << std::endl;
+                    usleep(100000);
+                    continue;
+                }
                 std::cerr << "【Client】中继断开" << std::endl;
                 break;
             }
             m_tun_dev.write(buffer, n);
         }
 
-        // TUN → 中继
+        // TUN → 中继（按协议分发读写方式）
         if (m_tun_dev.valid() && FD_ISSET(m_tun_dev.fd(), &read_fds)) {
             std::memset(buffer, 0, sizeof(buffer));
             int n = m_tun_dev.read(buffer, sizeof(buffer) - 1);
             if (n <= 0) continue;
-            if (tcp_write(m_remote_fd, m_remote_ssl, buffer, n) < 0) {
+            int ret;
+            if (m_protocol == 0) {
+                ret = tcp_write(m_remote_fd, m_remote_ssl, buffer, n);
+            } else {
+                ret = send(m_remote_fd, buffer, n, 0);
+            }
+            if (ret < 0) {
+                if (m_protocol == 1) {
+                    std::cerr << "【Client】[UDP] send 失败(errno=" << errno << ")，继续..." << std::endl;
+                    continue;
+                }
                 std::cerr << "【Client】TUN→中继失败" << std::endl;
                 break;
             }

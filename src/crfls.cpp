@@ -58,15 +58,14 @@ bool CRFLServer::start(){
     }
 
     //4.listen开始监听
-    if(listen(m_server_tcp_fd, SOMAXCONN) < 0){
+    if(listen(m_server_tcp_fd, SOMAXCONN) < 0){//Socket Option MAXimum CONNections,排队人数上限
         std::cerr<<"监听失败！"<<std::endl;
         return false;
     }
     std::cout<<"中继服务器已启动，监听"<<m_server_port<<"端口"<<std::endl;
     
     //5.select多路复用
-   
-
+    
     char buffer[65536];
 
     while(true){
@@ -219,7 +218,7 @@ bool CRFLServer::start(){
                     std::cout << "【Server】客户端" << sender.fd << " 挂断了(slot =" <<sender.slot<<")"<< std::endl;
                     tcp_close(sender.fd, sender.ssl);
                     m_tcp_clients.erase(m_tcp_clients.begin()+i);
-                    --i;
+                    --i; 
                     continue;
                 }
 
@@ -253,7 +252,7 @@ bool CRFLServer::start(){
                 
             }
         }
-         // ============ TUN 设备 → TCP 客户端：内核路由后的 IP 包转发给客户端 ============
+         // ============ TUN 设备 → 客户端（TCP/UDP）：内核路由后的 IP 包转发给客户端 ============
         // 原理：客户端 A 发来的 IP 包被写入 crfl[A]，内核路由到 crfl[B]
         //       然后从 crfl[B] 读出，发给客户端 B
         if (m_tun.enabled()) {
@@ -266,11 +265,22 @@ bool CRFLServer::start(){
                 int n = tun->read(buffer, sizeof(buffer) - 1);
                 if (n <= 0) continue;
 
-                // 找到 slot 对应的监听客户端，把 IP 包发给它
+                // 找到 slot 对应的监听客户端（先 TCP，没有再试 UDP），把 IP 包发给它
+                bool tun_sent = false;
                 for (TCPClient& client : m_tcp_clients) {
                     if (client.is_listener && client.slot == slot) {
                         tcp_write(client.fd, client.ssl, buffer, n);
                         client.tx_bytes += n;  // 统计发送字节数
+                        tun_sent = true;
+                    }
+                }
+                if (!tun_sent) {
+                    // TCP 没有监听端 → 尝试 UDP 监听端
+                    for (const UDPClient& client : m_udp_clients) {
+                        if (client.is_listener && client.slot == slot) {
+                            sendto(m_server_udp_fd, buffer, n, 0,
+                                   (sockaddr*)&client.addr, sizeof(client.addr));
+                        }
                     }
                 }
             }
@@ -414,6 +424,12 @@ bool CRFLServer::start(){
                         sendto(m_server_udp_fd, buffer, bytes_recieved, 0,(sockaddr*)&client.addr,sizeof(client.addr));
                         std::cout << "【Server】→ 转发给 forwarder slot=" << client.slot << std::endl;
                     }
+                }
+                // 同时写入 TUN（与 TCP listener 行为一致）
+                if (m_tun.enabled()) {
+                    TUNDevice* tun = m_tun.device(sender->slot);
+                    if (tun && tun->valid())
+                        tun->write(buffer, bytes_recieved);
                 }
             }
             else {
