@@ -57,7 +57,7 @@ bool TUNDevice::create(const std::string& name)
         ifr.ifr_name[IFNAMSIZ - 1] = '\0';  // 确保 null-terminated
     }
 
-    if (ioctl(m_fd, TUNSETIFF, &ifr) < 0) {
+    if (ioctl(m_fd, TUNSETIFF, &ifr) < 0) {//TUNSETIFF = TUN SET InterFace Flags。这是给 TUN 驱动的特殊命令码，意思是："请根据我提供的配置，创建一个新的虚拟网卡。"
         std::cerr << "【TUN】ioctl(TUNSETIFF) 失败！" << std::endl;
         perror("  TUNSETIFF");
         ::close(m_fd);
@@ -275,7 +275,7 @@ bool TUNManager::init(int max_slots, const std::string& base_cidr)
     // ---- 1. 解析 CIDR ----
     if (!parse_cidr(base_cidr, m_base_ip, m_prefix_len)) {
         std::cerr << "【TUNManager】CIDR 格式错误: " << base_cidr << std::endl;
-        std::cerr << "  正确格式举例: 10.0.0.1/24" << std::endl;
+        std::cerr << "  正确格式举例: 10.0.0.0/24 或 10.0.0.1/24" << std::endl;
         return false;
     }
 
@@ -395,7 +395,18 @@ bool TUNManager::parse_cidr(const std::string& cidr,
 
     prefix_len = std::atoi(pf_part.c_str());
     if (prefix_len < 0 || prefix_len > 32)
-        return false;  
+        return false;
+
+    // ---- 规范化：如果用户传的是网络号（如 10.0.0.0/24），
+    //     自动偏移到第一个可用 IP（10.0.0.1），避免绑定时报错
+    if (prefix_len < 32) {
+        uint32_t host_mask = (1U << (32 - prefix_len)) - 1;  // /24 → 0xFF
+        if ((ntohl(base_ip) & host_mask) == 0) {
+            // host 部分全 0 = 这是网络号，不是可用 IP
+            base_ip = htonl(ntohl(base_ip) + 1);
+        }
+    }
+
     return true;
 }
 

@@ -121,7 +121,7 @@ crfls -t -n 256
 You need to specify a virtual IP for each listening client, or just specify an IP range.
 
 ```bash
-crflc -s x.x.x.x -l 10.0.0.1/24
+crflc -s x.x.x.x -l 10.0.0.0/24
 ```
 
 ### Web Console
