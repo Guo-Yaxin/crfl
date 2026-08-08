@@ -19,6 +19,7 @@ struct UDPClient{
     sockaddr_in addr;
     bool is_listener;
     int slot;
+    time_t last_active;  // 最后活跃时间（心跳 + 超时淘汰）
 };
 
 class CRFLServer{

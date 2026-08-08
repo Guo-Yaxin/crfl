@@ -94,10 +94,27 @@ bool CRFLServer::start(){
 
         // 召唤看门狗！程序会在这里卡住（阻塞），直到篮子里有任何一个传呼机响了
         // 第一个参数是最大编号+1，第二个参数是“读篮子”的指针
-        int activity = select(max_fd+1,&read_fds,nullptr,nullptr,nullptr);
+        // UDP 没客户端时用 nullptr，避免 TCP 每 5 秒被无意义唤醒
+        struct timeval tv;
+        struct timeval *ptv = nullptr;
+        if (!m_udp_clients.empty()) {
+            tv.tv_sec = 5; tv.tv_usec = 0;
+            ptv = &tv;
+        }
+        int activity = select(max_fd+1, &read_fds, nullptr, nullptr, ptv);
         if(activity < 0) {
             std::cout<<"select报错！"<<std::endl;
             break;
+        }
+
+        // ===== UDP 超时清理（60 秒无数据 → 踢掉） =====
+        time_t now = time(NULL);
+        for (size_t i = 0; i < m_udp_clients.size(); ) {
+            if (now - m_udp_clients[i].last_active > 60) {
+                std::cout << "【Server】UDP客户端超时 slot=" << m_udp_clients[i].slot
+                          << " is_listener=" << m_udp_clients[i].is_listener << std::endl;
+                m_udp_clients.erase(m_udp_clients.begin() + i);
+            } else { ++i; }
         }
 
         //TCP业务分流
@@ -118,7 +135,7 @@ bool CRFLServer::start(){
                         close(new_client_fd);
                         continue;
                     }
-                }
+                } 
                 char hs_buf[256] = {0};
                 int hs_len = tcp_read(new_client_fd,new_ssl,hs_buf,sizeof(hs_buf)-1);
                 if(hs_len <= 0){
@@ -348,16 +365,16 @@ bool CRFLServer::start(){
   
                 // ====== 监听端握手 ======
                 if(msg.find("ROLE:LISTEN") == 0){
-                    // 踢掉同 IP 的旧监听端僵尸（UDP 无连接，服务器不知道客户端已退出）
-                    for (size_t i = 0; i < m_udp_clients.size(); ) {
-                        if (m_udp_clients[i].is_listener &&
-                            m_udp_clients[i].addr.sin_addr.s_addr == from_addr.sin_addr.s_addr) {
-                            std::cout << "【Server】移除旧监听客户端 slot=" << m_udp_clients[i].slot << std::endl;
-                            m_udp_clients.erase(m_udp_clients.begin() + i);
-                        } else {
-                            ++i;
-                        }
-                    }
+                    // [已注释] 踢僵尸逻辑被心跳超时淘汰替代（见 select 后的 UDP 超时清理）
+                    // for (size_t i = 0; i < m_udp_clients.size(); ) {
+                    //     if (m_udp_clients[i].is_listener &&
+                    //         m_udp_clients[i].addr.sin_addr.s_addr == from_addr.sin_addr.s_addr) {
+                    //         std::cout << "【Server】移除旧监听客户端 slot=" << m_udp_clients[i].slot << std::endl;
+                    //         m_udp_clients.erase(m_udp_clients.begin() + i);
+                    //     } else {
+                    //         ++i;
+                    //     }
+                    // }
                     std::vector<bool> used(m_max_listeners, false);
                     for(const UDPClient& client : m_udp_clients){
                         if(client.is_listener && client.slot < m_max_listeners) used[client.slot] = true;
@@ -369,7 +386,7 @@ bool CRFLServer::start(){
                     if(slot >= 0){
                         std::string resp = "SLOT:"+std::to_string(slot)+'\n';
                         sendto(m_server_udp_fd, resp.c_str(), resp.size(), 0, (sockaddr*)&from_addr, sizeof(from_addr));
-                        m_udp_clients.push_back({from_addr, true, slot});
+                        m_udp_clients.push_back({from_addr, true, slot, time(NULL)});
                         std::cout << "【Server】新监听客户端 slot=" << slot << std::endl;
                     }
                     else{
@@ -381,21 +398,21 @@ bool CRFLServer::start(){
                 // ====== 转发端握手 ======
                 else if(msg.find("ROLE:FORWARD:") == 0){
                     int slot = std::atoi(msg.c_str()+13);
-                    // 踢掉同 IP + 同 slot 的旧转发端僵尸
-                    for (size_t i = 0; i < m_udp_clients.size(); ) {
-                        if (!m_udp_clients[i].is_listener &&
-                            m_udp_clients[i].addr.sin_addr.s_addr == from_addr.sin_addr.s_addr &&
-                            m_udp_clients[i].slot == slot) {
-                            std::cout << "【Server】移除旧转发客户端 slot=" << slot << std::endl;
-                            m_udp_clients.erase(m_udp_clients.begin() + i);
-                        } else {
-                            ++i;
-                        }
-                    }
+                    // [已注释] 踢僵尸逻辑被心跳超时淘汰替代（见 select 后的 UDP 超时清理）
+                    // for (size_t i = 0; i < m_udp_clients.size(); ) {
+                    //     if (!m_udp_clients[i].is_listener &&
+                    //         m_udp_clients[i].addr.sin_addr.s_addr == from_addr.sin_addr.s_addr &&
+                    //         m_udp_clients[i].slot == slot) {
+                    //         std::cout << "【Server】移除旧转发客户端 slot=" << slot << std::endl;
+                    //         m_udp_clients.erase(m_udp_clients.begin() + i);
+                    //     } else {
+                    //         ++i;
+                    //     }
+                    // }
                     if(0 <= slot && slot < m_max_listeners){
                         const char*ok="OK\n";
                         sendto(m_server_udp_fd, ok, strlen(ok), 0, (sockaddr*)&from_addr, sizeof(from_addr));
-                        m_udp_clients.push_back({from_addr, false, slot});
+                        m_udp_clients.push_back({from_addr, false, slot, time(NULL)});
                         std::cout << "【Server】新转发客户端slot=" << slot << std::endl;
                     }
                     else{
@@ -414,6 +431,15 @@ bool CRFLServer::start(){
             }
 
             //已知客户端
+            sender->last_active = time(NULL);
+
+            // 心跳包不转发
+            if (bytes_recieved == 10 && strncmp(buffer, "KEEPALIVE\n", 10) == 0) {
+                // std::cout << "【Server】收到心跳 slot=" << sender->slot
+                //           << " is_listener=" << sender->is_listener << std::endl;
+                continue;
+            }
+
             std::cout << "【Server】收到已知客户端数据, sender slot=" << sender->slot
                       << " is_listener=" << sender->is_listener
                       << " bytes=" << bytes_recieved << std::endl;

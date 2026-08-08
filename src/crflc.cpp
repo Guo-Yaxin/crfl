@@ -238,7 +238,7 @@ bool CRFLClient::run_forward(){
         std::cerr<<"-f端握手失败！"<<std::endl;
          tcp_close(m_remote_fd, m_remote_ssl);
         return false;
-    }
+    }  
     // UDP: 握手成功后 connect，锁定 NAT 映射
     if (m_protocol == 1) {
         if (connect(m_remote_fd, (sockaddr*)&m_server_addr, sizeof(m_server_addr)) < 0) {
@@ -251,7 +251,7 @@ bool CRFLClient::run_forward(){
 
     // 2.本地服务连接初始为空，等中继来数据时再按需连接
     m_local_fd = -1;
-    char buffer[1024];
+    char buffer[65536];
 
     // 3.主循环：中继连接一直活着，本地服务断开后自动重连
     while(true){
@@ -266,10 +266,19 @@ bool CRFLClient::run_forward(){
             if(m_local_fd > max_fd) max_fd = m_local_fd;
         }
 
-        int activity = select(max_fd+1, &read_fds, nullptr, nullptr, nullptr);
+        struct timeval fwd_tv;
+        fwd_tv.tv_sec = 20; fwd_tv.tv_usec = 0;
+        int activity = select(max_fd+1, &read_fds, nullptr, nullptr,
+                              (m_protocol == 1) ? &fwd_tv : nullptr);
         if(activity < 0){
             std::cerr << "select 报错了！" << std::endl;
             break;
+        }
+        if (activity == 0 && m_protocol == 1) {
+            if (send(m_remote_fd, "KEEPALIVE\n", 10, 0) < 0) {
+                std::cerr << "【Client】心跳发送失败(errno=" << errno << ")，继续..." << std::endl;
+            }
+            continue;
         }
 
         // 路线一：中继服务器来数据了
@@ -407,11 +416,12 @@ bool CRFLClient::run_listen(){
     }
 
     // 3.主循环
-    char buffer[1024];
+    char buffer[65536];
     sockaddr_in udp_user_addr;
     std::memset(&udp_user_addr,0,sizeof(udp_user_addr));
     socklen_t udp_user_len = sizeof(udp_user_addr);
     bool udp_user_exist = false;
+    time_t udp_user_last = 0;  // 本地用户最后活跃时间
 
     if(m_protocol == 0){
         // ============ TCP 模式 ============
@@ -524,10 +534,26 @@ bool CRFLClient::run_listen(){
             FD_SET(m_local_fd, &read_fds);
             int max_fd = (m_local_fd > m_remote_fd) ? m_local_fd : m_remote_fd;
 
-            int activity = select(max_fd+1, &read_fds, nullptr, nullptr, nullptr);
+            struct timeval listen_tv;
+            listen_tv.tv_sec = 20; listen_tv.tv_usec = 0;
+            int activity = select(max_fd+1, &read_fds, nullptr, nullptr,
+                                  (m_protocol == 1) ? &listen_tv : nullptr);
             if(activity < 0){
                 std::cerr<<"select 报错了！"<<std::endl;
                 break;
+            }
+            if (activity == 0 && m_protocol == 1) {
+                if (send(m_remote_fd, "KEEPALIVE\n", 10, 0) < 0) {
+                    std::cerr << "【Client】心跳发送失败(errno=" << errno << ")，继续..." << std::endl;
+                }
+                continue;
+            }
+
+            // 本地用户 60 秒无数据 → 回到 buffering 模式（防止往死地址发数据）
+            if (udp_user_exist && time(NULL) - udp_user_last > 60) {
+                std::cout << "【Client-listen】本地用户超时未活动，回到缓冲模式" << std::endl;
+                udp_user_exist = false;
+                std::memset(&udp_user_addr, 0, sizeof(udp_user_addr));
             }
 
             // 中继 → 本地
@@ -549,8 +575,10 @@ bool CRFLClient::run_listen(){
                     sendto(m_local_fd, buffer, bytes, 0,(sockaddr*)&udp_user_addr, udp_user_len);
                 } else if(pending_buffers.size() < 64) {
                     pending_buffers.push_back(std::vector<char>(buffer, buffer+bytes));
+                } else {
+                    std::cerr << "【Client-listen】缓冲已满(64包)，丢弃数据" << std::endl;
                 }
-                            }
+            }
 
             // 本地 → 中继
             if(FD_ISSET(m_local_fd, &read_fds)){
@@ -559,6 +587,7 @@ bool CRFLClient::run_listen(){
                 if(bytes > 0){
                     std::cout << "【Client-listen】收到本地用户数据 " << bytes << " 字节，转发给中继" << std::endl;
                     udp_user_exist = true;
+                    udp_user_last = time(NULL);
                     for(auto&buf:pending_buffers){
                         sendto(m_local_fd, buf.data(), buf.size(), 0, (sockaddr*)&udp_user_addr, udp_user_len);
                     }
@@ -630,9 +659,19 @@ bool CRFLClient::run_tun() {
         int max_fd = m_remote_fd;
         if (m_tun_dev.fd() > max_fd) max_fd = m_tun_dev.fd();
 
-        if (select(max_fd + 1, &read_fds, nullptr, nullptr, nullptr) < 0) {
+        struct timeval tun_tv;
+        tun_tv.tv_sec = 20; tun_tv.tv_usec = 0;
+        int nfds = select(max_fd + 1, &read_fds, nullptr, nullptr,
+                          (m_protocol == 1) ? &tun_tv : nullptr);
+        if (nfds < 0) {
             std::cerr << "【Client】select 出错" << std::endl;
             break;
+        }
+        if (nfds == 0 && m_protocol == 1) {
+            if (send(m_remote_fd, "KEEPALIVE\n", 10, 0) < 0) {
+                std::cerr << "【Client】心跳发送失败(errno=" << errno << ")，继续..." << std::endl;
+            }
+            continue;
         }
 
         // 中继 → TUN（按协议分发读写方式）
