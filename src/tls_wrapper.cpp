@@ -1,8 +1,11 @@
 #include "tls_wrapper.h"
 #include <iostream>
 #include <cstring>
+#include <cerrno>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <signal.h>
+#include <poll.h>
 
 // ==================== TLSManager ====================
 
@@ -217,25 +220,114 @@ bool TLSManager::enabled() const {
 
 // ==================== 工具函数 ====================
 
+// tcp_read — 统一读（SSL / 明文）
+//   返回值 >0: 读取字节数
+//   返回值  0: 对端正常关闭
+//   返回值 -1: 错误（errno 区分：EAGAIN=暂无可读, 其他=致命）
+//
+//   非阻塞 SSL 关键：SSL_read 返回 -1 不一定是致命错误，
+//   必须用 SSL_get_error 判断是不是 WANT_READ/WANT_WRITE。
 int tcp_read(int fd, SSL* ssl, void* buf, int len) {
     if (ssl) {
-        return SSL_read(ssl, buf, len);
+        int ret = SSL_read(ssl, buf, len);
+        if (ret <= 0) {
+            int ssl_err = SSL_get_error(ssl, ret);
+            if (ssl_err == SSL_ERROR_WANT_READ ||
+                ssl_err == SSL_ERROR_WANT_WRITE) {
+                errno = EAGAIN;
+                return -1;
+            }
+            if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+                return 0;  // 对端发来 close_notify，正常关闭
+            }
+            // SSL_ERROR_SYSCALL / SSL_ERROR_SSL → 致命错误
+            return -1;
+        }
+        return ret;
     } else {
         return recv(fd, buf, len, 0);
     }
 }
 
+// tcp_write — 统一写（SSL / 明文）
+//   返回值 >0: 写入字节数
+//   返回值 -1: 错误（errno 区分：EAGAIN=暂不可写, 其他=致命）
+//
+//   非阻塞 SSL 关键：SSL_write 返回 -1 同样需要 SSL_get_error 区分。
+//   明文 send() 加 MSG_NOSIGNAL 防止 SIGPIPE 杀死进程。
 int tcp_write(int fd, SSL* ssl, const void* buf, int len) {
     if (ssl) {
-        return SSL_write(ssl, buf, len);
+        int sent = 0;
+        int retries = 0;
+        while (sent < len) {
+            int ret = SSL_write(ssl, (const char*)buf + sent, len - sent);
+            if (ret > 0) {
+                sent += ret;
+                retries = 0;
+                continue;
+            }
+            int ssl_err = SSL_get_error(ssl, ret);
+            if (ssl_err == SSL_ERROR_WANT_WRITE) {
+                if (++retries > 100) { errno = EAGAIN; return -1; }
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                poll(&pfd, 1, 10);
+                continue;
+            }
+            if (ssl_err == SSL_ERROR_WANT_READ) {
+                if (++retries > 100) { errno = EAGAIN; return -1; }
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLIN;
+                poll(&pfd, 1, 10);
+                continue;
+            }
+            return -1;
+        }
+        return sent;
     } else {
-        return send(fd, buf, len, 0);
+        int sent = 0;
+        int retries = 0;
+        while (sent < len) {
+            int ret = send(fd, (const char*)buf + sent, len - sent, MSG_NOSIGNAL);
+            if (ret > 0) {
+                sent += ret;
+                retries = 0;
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (++retries > 100) return (sent > 0) ? sent : -1;
+                struct pollfd pfd;
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                poll(&pfd, 1, 10);
+                continue;
+            }
+            return -1;
+        }
+        return sent;
     }
 }
 
+// tcp_close — 关闭 TLS + TCP
+//   SSL_shutdown 必须调两次（双向 close_notify），忽略 WANT_READ/WANT_WRITE。
 void tcp_close(int fd, SSL*& ssl) {
     if (ssl) {
-        SSL_shutdown(ssl);
+        // 双向关闭：第一次发送 close_notify，第二次接收对端 close_notify
+        int r = SSL_shutdown(ssl);
+        if (r == 0) {
+            // 需要第二次调用完成双向关闭
+            r = SSL_shutdown(ssl);
+        }
+        // 忽略 WANT_READ/WANT_WRITE（非阻塞 socket 上正常），SSL_free 会清理
+        if (r < 0) {
+            int ssl_err = SSL_get_error(ssl, r);
+            if (ssl_err == SSL_ERROR_WANT_READ ||
+                ssl_err == SSL_ERROR_WANT_WRITE) {
+                // 非阻塞 socket 上正常，忽略
+            }
+        }
         SSL_free(ssl);
         ssl = nullptr;
     }

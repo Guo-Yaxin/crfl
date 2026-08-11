@@ -89,7 +89,7 @@ bool TUNDevice::configure(const std::string& ip, const std::string& netmask)
         return false;
     }
 
-    struct ifreq ifr;
+    struct ifreq ifr;//Interface Request（网卡操作申请表）
     bool ok = true;
 
     // ==== 配置 1/4：设置 IP 地址 ====
@@ -98,7 +98,6 @@ bool TUNDevice::configure(const std::string& ip, const std::string& netmask)
 
     std::memset(&ifr, 0, sizeof(ifr));
     std::strncpy(ifr.ifr_name, m_name.c_str(), IFNAMSIZ - 1);
-
     struct sockaddr_in* addr = (struct sockaddr_in*)&ifr.ifr_addr;
     addr->sin_family = AF_INET;
 
